@@ -274,10 +274,26 @@ func (s *Syncer) SyncMembers(ctx context.Context) {
 		slog.Warn("trackintegration: member sync — enumerate workspaces", slog.String("err", err.Error()))
 		return
 	}
+	// ONE INFO LINE PER SWEEP, not one per workspace. The sweep runs every 2 minutes over every
+	// workspace Track has ever minted (one per identity at sign-in), so a per-workspace INFO line
+	// grew with every account ever made and filled the server's disk on 30 Nov (B43.45). The
+	// per-workspace line is DEBUG; a failure still logs per workspace at WARN with its error.
+	var upsertedTotal, prunedTotal, failed int
 	for _, wsID := range wsIDs {
-		// A failure on one workspace never aborts the sweep — SyncOneWorkspace logs and returns.
-		_ = s.SyncOneWorkspace(ctx, wsID)
+		// A failure on one workspace never aborts the sweep — syncOne logs and returns.
+		upserted, pruned, err := s.syncOne(ctx, wsID)
+		if err != nil {
+			failed++
+			continue
+		}
+		upsertedTotal += upserted
+		prunedTotal += pruned
 	}
+	slog.Info("trackintegration: member sync — sweep done",
+		slog.Int("workspaces", len(wsIDs)),
+		slog.Int("upserted", upsertedTotal),
+		slog.Int("pruned", prunedTotal),
+		slog.Int("failed", failed))
 }
 
 // SyncOneWorkspace pulls ONE workspace's roster from Track and reconciles it. Extracted verbatim
@@ -298,21 +314,28 @@ func (s *Syncer) SyncOneWorkspace(ctx context.Context, wsID string) error {
 	if !s.memberSyncOn() {
 		return nil
 	}
+	_, _, err := s.syncOne(ctx, wsID)
+	return err
+}
+
+// syncOne is SyncOneWorkspace's body, returning the counts so the sweep can sum them into its
+// one summary line. A failure logs at WARN with its error; success logs at DEBUG only.
+func (s *Syncer) syncOne(ctx context.Context, wsID string) (upserted, pruned int, err error) {
 	refs, err := s.members.GetWorkspaceMembers(ctx, wsID)
 	if err != nil {
 		slog.Warn("trackintegration: member sync — pull failed, skipping workspace",
 			slog.String("workspace_id", wsID), slog.String("err", err.Error()))
-		return err
+		return 0, 0, err
 	}
-	upserted, pruned, err := s.store.ReconcileWorkspace(ctx, wsID, refs)
+	upserted, pruned, err = s.store.ReconcileWorkspace(ctx, wsID, refs)
 	if err != nil {
 		slog.Warn("trackintegration: member sync — reconcile failed",
 			slog.String("workspace_id", wsID), slog.String("err", err.Error()))
-		return err
+		return 0, 0, err
 	}
-	slog.Info("trackintegration: member sync — workspace reconciled",
+	slog.Debug("trackintegration: member sync — workspace reconciled",
 		slog.String("workspace_id", wsID),
 		slog.Int("upserted", upserted),
 		slog.Int("pruned", pruned))
-	return nil
+	return upserted, pruned, nil
 }

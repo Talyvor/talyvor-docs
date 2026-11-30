@@ -1,8 +1,12 @@
 package trackintegration
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/talyvor/docs/internal/membership"
@@ -271,5 +275,42 @@ func TestSyncOneWorkspace_UnconfiguredIsNoOp(t *testing.T) {
 	}
 	if len(fake.calls) != 0 {
 		t.Errorf("unconfigured sync called upstream %v — it must not", fake.calls)
+	}
+}
+
+// B43.45: the sweep runs every 2 minutes over every workspace Track has minted, so it writes ONE
+// INFO line per sweep, not one per workspace — a per-workspace INFO line filled the server's disk.
+func TestSyncMembers_OneInfoLinePerSweep(t *testing.T) {
+	d := testutil.New(t)
+	ctx := context.Background()
+	wsA, wsB, wsC := d.Workspace(t), d.Workspace(t), d.Workspace(t)
+
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(prev)
+
+	fake := &fakeMemberSource{configured: true, wsIDs: []string{wsA, wsB, wsC}, rosters: map[string][]membership.MemberRef{
+		wsA: {{Email: "alice@corp.com", Role: "admin", MemberID: "m1"}},
+		wsB: {{Email: "bob@corp.com", Role: "member", MemberID: "m2"}},
+		wsC: {{Email: "carol@corp.com", Role: "member", MemberID: "m3"}},
+	}}
+	NewSyncer(nil, nil, nil, "").WithMemberSync(fake, membership.NewStore(d.Pool)).SyncMembers(ctx)
+
+	var info []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line is not JSON: %q", line)
+		}
+		if rec["level"] == "INFO" && strings.Contains(rec["msg"].(string), "member sync") {
+			info = append(info, rec)
+		}
+	}
+	if len(info) != 1 {
+		t.Fatalf("a sweep over 3 workspaces wrote %d INFO member-sync lines, want 1:\n%s", len(info), buf.String())
+	}
+	if info[0]["workspaces"] != float64(3) || info[0]["upserted"] != float64(3) || info[0]["failed"] != float64(0) {
+		t.Fatalf("summary line = %v, want workspaces=3 upserted=3 failed=0", info[0])
 	}
 }
